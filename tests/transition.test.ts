@@ -348,9 +348,11 @@ describe("FCRA gate", () => {
     const tooSoon = await expectCode(close({ backgroundCheckIds: [checkId] }), "fcra_waiting_period");
     expect(tooSoon.details.earliest).toBe(addWeekdays(today, 5));
 
-    // The last notice date whose fifth weekday is today, so the boundary is exact.
+    // The latest notice date that allows a decision today, so the boundary is exact: its
+    // fifth weekday is today, or on a weekend the Friday before (no notice's fifth weekday
+    // falls on a weekend).
     let notice = addDays(today, -5);
-    while (addWeekdays(notice, 5) !== today) notice = addDays(notice, -1);
+    while (addWeekdays(notice, 5) > today) notice = addDays(notice, -1);
     await db.update(backgroundCheck).set({ preAdverseNoticeOn: notice }).where(eq(backgroundCheck.id, checkId));
     const result = await close({ backgroundCheckIds: [checkId] });
     expect(result.application.status).toBe("closed");
