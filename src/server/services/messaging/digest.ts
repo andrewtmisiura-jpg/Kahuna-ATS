@@ -6,14 +6,16 @@ import { application, employer, message } from "@/db/schema";
 import { SYSTEM_ACTOR } from "../actor";
 import { BACKUP_HEARTBEAT_NAME, readHeartbeat } from "../health";
 import { notifyAdmin } from "../notify";
+import { applicationsWaitingForScore, scoringOutageSince } from "../scoring/jobs";
 import { addDays, centralDate, centralInstant, centralParts } from "../time";
 import { countUnhandledInbound } from "./inbox";
 import type { Providers } from "./providers/types";
 import { processMessages, queueMessage } from "./send";
 
 // The 7am Central daily digest (PLAN.md, Stack; DATA_MODEL.md, "Alerts"): what
-// happened since yesterday's 7am, the unhandled-text count and the newest
-// backup's age, emailed to ALERT_EMAIL once a day (dedupe key digest:<date>).
+// happened since yesterday's 7am, the unhandled-text count, whether AI scoring is
+// paused and the newest backup's age, emailed to ALERT_EMAIL once a day (dedupe key
+// digest:<date>).
 
 export const DIGEST_HOUR_CENTRAL = 7;
 export const DIGEST_DEDUPE_PREFIX = "digest:";
@@ -32,6 +34,11 @@ export type DigestCounts = {
   emailsBounced: number;
   unhandledTexts: number;
   alerts: { count: number; kinds: string[] };
+  // Set while AI scoring is paused (scoring/jobs.ts, scoringOutageSince). The outage
+  // sends one alert, so this line is what keeps a long one in view.
+  scoringPausedSince: Date | null;
+  // Applications that outage holds up; 0 while scoring is not paused.
+  scoresWaiting: number;
   lastBackupAt: Date | null;
   backupAgeHours: number | null;
 };
@@ -66,6 +73,7 @@ export async function buildDigest(db: Db, now: Date = new Date()): Promise<Diges
     .where(and(like(message.dedupeKey, "alert:%"), gte(message.createdAt, from), lt(message.createdAt, to)));
   const kinds = [...new Set(alertRows.map((row) => row.key?.split(":")[1] ?? "unknown"))].sort();
 
+  const scoringPausedSince = await scoringOutageSince(db);
   const lastBackupAt = await readHeartbeat(db, BACKUP_HEARTBEAT_NAME);
   return {
     date,
@@ -82,6 +90,8 @@ export async function buildDigest(db: Db, now: Date = new Date()): Promise<Diges
     ),
     unhandledTexts: await countUnhandledInbound(db),
     alerts: { count: alertRows.length, kinds },
+    scoringPausedSince,
+    scoresWaiting: scoringPausedSince ? await applicationsWaitingForScore(db) : 0,
     lastBackupAt,
     backupAgeHours: lastBackupAt ? Math.round(((now.getTime() - lastBackupAt.getTime()) / 3_600_000) * 10) / 10 : null,
   };
@@ -97,6 +107,14 @@ export function renderDigest(d: DigestCounts): { subject: string; body: string }
     d.lastBackupAt === null
       ? "never (no backup recorded yet)"
       : `${d.backupAgeHours} hours ago${d.backupAgeHours! > 36 ? " (older than 36 hours)" : ""}`;
+  // Only while an outage holds up an application; turning scoring off clears it.
+  const scoring =
+    d.scoringPausedSince && d.scoresWaiting > 0
+      ? [
+          `AI scoring: paused since ${centralDate(d.scoringPausedSince)}, ${d.scoresWaiting} application${d.scoresWaiting === 1 ? "" : "s"} waiting for a score. ` +
+            "The scoring call cannot go through; check ANTHROPIC_API_KEY and the Anthropic account.",
+        ]
+      : [];
   const body = [
     `Tidepool daily digest for ${d.date} (the 24 hours ending 7:00am Central).`,
     "",
@@ -109,6 +127,7 @@ export function renderDigest(d: DigestCounts): { subject: string; body: string }
     `Emails bounced: ${d.emailsBounced}`,
     `Unhandled texts right now: ${d.unhandledTexts}`,
     `Alerts since yesterday: ${d.alerts.count}${d.alerts.kinds.length > 0 ? ` (${d.alerts.kinds.join(", ")})` : ""}`,
+    ...scoring,
     `Last backup: ${backup}`,
     carrierNote,
   ]

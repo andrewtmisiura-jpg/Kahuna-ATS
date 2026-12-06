@@ -13,7 +13,7 @@ import { runDueJobs, STUCK_AFTER_MS, type RunJobsOptions } from "@/server/servic
 import { createSinkProviders } from "@/server/services/messaging/providers";
 import { ScorerError } from "@/server/services/scoring/errors";
 import { fakeScorer } from "@/server/services/scoring/fake";
-import { queueMissingScores, requestRescore, scoreDedupeKey, scoringCallsOn, scoringCapFor } from "@/server/services/scoring/jobs";
+import { queueMissingScores, requestRescore, scoreDedupeKey, scoringCallsOn, scoringCapFor, scoringOutageSince } from "@/server/services/scoring/jobs";
 import { enqueueRescore } from "@/server/services/scoring/rescore";
 import type { Scorer } from "@/server/services/scoring/types";
 import { withRollback } from "./helpers/db";
@@ -194,13 +194,27 @@ describe("claiming and running", () => {
       expect(rows.map((row) => [row.status, row.attempts])).toEqual(ids.map(() => ["queued", 0]));
       const emails = (words: string) => sink.sent.filter((s) => s.channel === "email" && s.message.subject.includes(words));
       expect(emails("gave up")).toHaveLength(0);
-      // One "paused" email an hour, not one a pass.
-      const hours = new Set(Array.from({ length: 40 }, (_, pass) => Math.floor((start.getTime() + minutes(5 * pass)) / minutes(60))));
-      expect(emails("AI scoring is paused")).toHaveLength(hours.size);
+      // One "paused" email for the whole outage, not one an hour or one a pass.
+      expect(emails("AI scoring is paused")).toHaveLength(1);
+      expect(emails("AI scoring is paused")[0]!.message.body).toContain("This is the only email about it");
+      const since = await scoringOutageSince(tx);
+      expect(since!.getTime() - start.getTime()).toBeGreaterThanOrEqual(0);
+      expect(since!.getTime() - start.getTime()).toBeLessThan(minutes(5));
 
-      // The key is fixed: within the hour every job is scored.
-      expect(await runDueJobs(tx, options({ now: new Date(now.getTime() + minutes(60)), providers: sink }))).toMatchObject({ claimed: 3, succeeded: 3 });
+      // The key is fixed: within the hour every job is scored, which ends the outage.
+      const fixed = new Date(now.getTime() + minutes(60));
+      expect(await runDueJobs(tx, options({ now: fixed, providers: sink }))).toMatchObject({ claimed: 3, succeeded: 3 });
       expect(await tx.select().from(aiScore).where(inArray(aiScore.applicationId, ids))).toHaveLength(3);
+      expect(await scoringOutageSince(tx)).toBeNull();
+
+      // A refusal after that is a new outage, with one email of its own.
+      await submitted(tx, role);
+      const later = new Date(fixed.getTime() + minutes(5));
+      for (const at of [later, new Date(later.getTime() + minutes(65))]) {
+        expect(await runDueJobs(tx, options({ now: at, scorer: refused, providers: sink }))).toMatchObject({ claimed: 1, retried: 1 });
+      }
+      expect(emails("AI scoring is paused")).toHaveLength(2);
+      expect((await scoringOutageSince(tx))!.getTime()).toBeGreaterThanOrEqual(later.getTime());
     });
   });
 

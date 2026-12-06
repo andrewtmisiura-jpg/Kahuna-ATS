@@ -5,10 +5,17 @@ import { application, cronHeartbeat, message } from "@/db/schema";
 import { seedPhase1 } from "@/db/seed";
 import { uuidv7 } from "@/lib/uuid";
 import { BACKUP_HEARTBEAT_NAME, writeHeartbeat } from "@/server/services/health";
-import { buildDigest, DIGEST_DEDUPE_PREFIX, digestWindow, renderDigest, sendDailyDigest } from "@/server/services/messaging/digest";
+import { runDueJobs } from "@/server/services/jobs/run";
+import { buildDigest, DIGEST_DEDUPE_PREFIX, digestWindow, renderDigest, sendDailyDigest, type DigestCounts } from "@/server/services/messaging/digest";
 import { countUnhandledInbound } from "@/server/services/messaging/inbox";
 import { createSinkProviders } from "@/server/services/messaging/providers";
-import { createApplication, createPerson, loadSnow, nextMobile, TEST_ADMIN_EMAIL, type SnowFixture } from "./helpers/fixtures";
+import { ScorerError } from "@/server/services/scoring/errors";
+import { fakeScorer } from "@/server/services/scoring/fake";
+import { applicationsWaitingForScore } from "@/server/services/scoring/jobs";
+import type { Scorer } from "@/server/services/scoring/types";
+import { withRollback } from "./helpers/db";
+import { createApplication, createPerson, loadAdminId, loadSnow, nextMobile, TEST_ADMIN_EMAIL, type SnowFixture } from "./helpers/fixtures";
+import { createScoringRole, submitScoringApplication } from "./helpers/scoring";
 
 // A window in the past (Feb 2026, standard time) so rows other test files write
 // "now" never land in it: the 24 hours ending 7:00am CST on Feb 10, 2026.
@@ -93,10 +100,53 @@ describe("daily digest", () => {
   });
 
   it("warns when a fifth or more of 10+ texts went undelivered", () => {
-    const base = { date: "2026-02-10", from: NOW, to: NOW, started: 0, submitted: 0, textsDelivered: 0, textsFailed: 0, emailsBounced: 0, unhandledTexts: 0, alerts: { count: 0, kinds: [] }, lastBackupAt: null, backupAgeHours: null };
+    const base = { date: "2026-02-10", from: NOW, to: NOW, started: 0, submitted: 0, textsDelivered: 0, textsFailed: 0, emailsBounced: 0, unhandledTexts: 0, alerts: { count: 0, kinds: [] }, scoringPausedSince: null, scoresWaiting: 0, lastBackupAt: null, backupAgeHours: null };
     expect(renderDigest({ ...base, textsSent: 10, textsUndelivered: 2 }).body).toContain("carriers are filtering");
     expect(renderDigest({ ...base, textsSent: 9, textsUndelivered: 9 }).body).not.toContain("carriers are filtering");
     expect(renderDigest({ ...base, textsSent: 0, textsUndelivered: 0 }).body).toContain("Last backup: never");
+  });
+
+  it("says AI scoring is paused only while an outage holds up an application", () => {
+    const base: DigestCounts = { date: "2026-02-10", from: NOW, to: NOW, started: 0, submitted: 0, textsSent: 0, textsDelivered: 0, textsUndelivered: 0, textsFailed: 0, emailsBounced: 0, unhandledTexts: 0, alerts: { count: 0, kinds: [] }, scoringPausedSince: null, scoresWaiting: 0, lastBackupAt: null, backupAgeHours: null };
+    // 11:30pm Central on Feb 8 is already Feb 9 in UTC; the digest names the Central date.
+    const since = new Date("2026-02-09T05:30:00Z");
+    expect(renderDigest({ ...base, scoringPausedSince: since, scoresWaiting: 1 }).body).toContain(
+      "AI scoring: paused since 2026-02-08, 1 application waiting for a score. The scoring call cannot go through; check ANTHROPIC_API_KEY and the Anthropic account.",
+    );
+    expect(renderDigest({ ...base, scoringPausedSince: since, scoresWaiting: 3 }).body).toContain("3 applications waiting for a score");
+    expect(renderDigest({ ...base, scoringPausedSince: since, scoresWaiting: 0 }).body).not.toContain("AI scoring");
+    expect(renderDigest(base).body).not.toContain("AI scoring");
+  });
+
+  it("reads the scoring outage from the job runner's alert until a scoring call goes through", async () => {
+    const adminId = await loadAdminId(db);
+    await withRollback(db, async (tx) => {
+      const role = await createScoringRole(tx, { adminId });
+      const answers = { commitment: "Called ahead.", mistake: "Told them." };
+      const waitingBefore = await applicationsWaitingForScore(tx);
+      await submitScoringApplication(tx, role, answers);
+      await submitScoringApplication(tx, role, answers);
+      const refused: Scorer = {
+        score: async () => {
+          throw new ScorerError("unavailable", "Anthropic refused the scoring call (401 authentication_error)");
+        },
+      };
+      const now = new Date();
+      await runDueJobs(tx, { now, providers: createSinkProviders(), timeBudgetMs: 60_000, scorer: refused });
+
+      const paused = await buildDigest(tx, now);
+      expect(paused.scoringPausedSince!.getTime()).toBeGreaterThanOrEqual(now.getTime());
+      expect(paused.scoresWaiting - waitingBefore).toBe(2);
+      expect(renderDigest(paused).body).toContain(`${paused.scoresWaiting} applications waiting for a score`);
+
+      // The key is fixed: the next pass after the refused job's hour scores both, which ends the outage.
+      const fixed = new Date(now.getTime() + 61 * 60_000);
+      const run = await runDueJobs(tx, { now: fixed, providers: createSinkProviders(), timeBudgetMs: 60_000, scorer: fakeScorer });
+      expect(run.succeeded).toBeGreaterThanOrEqual(2);
+      const working = await buildDigest(tx, fixed);
+      expect(working).toMatchObject({ scoringPausedSince: null, scoresWaiting: 0 });
+      expect(renderDigest(working).body).not.toContain("AI scoring");
+    });
   });
 
   it("sends once per day, at or after 7am Central, to ALERT_EMAIL, and alerts on a stale backup", async () => {

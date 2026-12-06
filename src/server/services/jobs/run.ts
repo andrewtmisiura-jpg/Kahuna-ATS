@@ -6,7 +6,7 @@ import { staffActor, SYSTEM_ACTOR } from "../actor";
 import type { Providers } from "../messaging/providers/types";
 import { notifyAdmin } from "../notify";
 import { ScorerError } from "../scoring/errors";
-import { capAlertKind, capAlertSent, queueMissingScores, SCORE_JOB, scoringCapFor } from "../scoring/jobs";
+import { capAlertKind, capAlertSent, queueMissingScores, SCORE_JOB, SCORING_UNAVAILABLE_ALERT, scoringCapFor, scoringOutageSince } from "../scoring/jobs";
 import { getScorer } from "../scoring/provider";
 import { scoreApplication } from "../scoring/score-application";
 import type { Scorer } from "../scoring/types";
@@ -40,8 +40,9 @@ export type JobsSummary = {
 // after 2, 4, 8, ... minutes (at most 60) until max_attempts, then the job is dead and
 // alerted. A failed scoring call ends scoring for the pass, so an outage costs one
 // attempt a pass rather than one for every queued score; a refusal a retry will not fix
-// (no key, a key or model the API refuses) costs none. A scoring job over the employer's
-// daily cap waits for the next Central day. No job is claimed once timeBudgetMs has passed.
+// (no key, a key or model the API refuses) costs none and sends one alert for the whole
+// outage, not one an hour. A scoring job over the employer's daily cap waits for the
+// next Central day. No job is claimed once timeBudgetMs has passed.
 
 // A job still running after this long was cut off (a crash, a deploy) and goes back to retry.
 export const STUCK_AFTER_MS = 15 * 60_000;
@@ -275,12 +276,16 @@ async function alertDead(db: Db, row: JobRow, error: string, providers: Provider
   );
 }
 
+// One email an outage: none while an earlier one is still open (no score row since it),
+// however many passes the outage lasts. The daily digest says scoring is paused until then.
 async function alertScoringUnavailable(db: Db, error: unknown, providers: Providers, now: Date) {
+  if (await scoringOutageSince(db)) return;
   await notifyAdmin(
     db,
-    "scoring_unavailable",
+    SCORING_UNAVAILABLE_ALERT,
     "AI scoring is paused: the scoring call cannot go through",
-    `${describeError(error)}\nScoring jobs stay queued and are tried again on later passes. Check ANTHROPIC_API_KEY and the Anthropic account.`,
+    `${describeError(error)}\nScoring jobs stay queued and are tried again on later passes. Check ANTHROPIC_API_KEY and the Anthropic account.\n` +
+      "This is the only email about it: until a scoring call goes through again, the daily digest says scoring is paused.",
     { providers, now },
   );
 }

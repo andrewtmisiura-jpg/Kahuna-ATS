@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNotNull, isNull, like, lt, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNotNull, isNull, like, lt, max, min, ne, sql } from "drizzle-orm";
 import type { Db } from "@/db";
 import { aiScore, application, employer, job, message, role, rubric, rubricVersion, type ScoringMode } from "@/db/schema";
 import { uuidv7 } from "@/lib/uuid";
@@ -199,4 +199,36 @@ export async function capAlertSent(db: Db, employerId: string, date: string): Pr
     .where(like(message.dedupeKey, `alert:${capAlertKind(employerId, date)}:%`))
     .limit(1);
   return Boolean(row);
+}
+
+// ---------------------------------------------------------------------------
+// Scoring outages (DATA_MODEL.md, job): no scoring call can go through, such as a
+// missing key or a key the API refuses.
+
+// The alert kind for an outage: jobs/run.ts sends it, the daily digest reads it.
+export const SCORING_UNAVAILABLE_ALERT = "scoring_unavailable";
+
+// When the open outage began: the first scoring_unavailable alert since the newest score
+// row, or null when there is none. Every score row, whatever its status, means a call
+// went through, so an outage stays open until one does. The job runner alerts only
+// while none is open, so one outage sends one email however long it lasts.
+export async function scoringOutageSince(db: Db): Promise<Date | null> {
+  const [scored] = await db.select({ at: max(aiScore.createdAt) }).from(aiScore);
+  const [alert] = await db
+    .select({ since: min(message.createdAt) })
+    .from(message)
+    .where(and(like(message.dedupeKey, `alert:${SCORING_UNAVAILABLE_ALERT}:%`), scored?.at ? gt(message.createdAt, scored.at) : undefined));
+  return alert?.since ?? null;
+}
+
+// Applications with a scoring job waiting in a role whose scoring is on: the ones an
+// outage holds up. A role with scoring off claims nothing, so its jobs do not count.
+export async function applicationsWaitingForScore(db: Db): Promise<number> {
+  const [row] = await db
+    .select({ count: sql<number>`count(distinct ${application.id})::int` })
+    .from(job)
+    .innerJoin(application, sql`${application.id}::text = ${job.payload}->>'application_id'`)
+    .innerJoin(rubric, eq(rubric.roleId, application.roleId))
+    .where(and(eq(job.kind, SCORE_JOB), inArray(job.status, ["queued", "retry"]), ne(rubric.scoringMode, "off"), isNull(application.deletedAt)));
+  return row?.count ?? 0;
 }

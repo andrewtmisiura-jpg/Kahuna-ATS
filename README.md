@@ -28,7 +28,7 @@ One Railway project with three services:
 
 Every variable is pasted into Railway, never committed; `.env.example` lists them. Set `TZ=UTC` on both services. Phase 2 adds three:
 
-- `ANTHROPIC_API_KEY`: the Anthropic Console key (with a monthly cap) that AI scoring uses, on the cron service, where scoring jobs run, and on web, for the rubric editor's Try it. Never logged or returned. Without it nothing is scored: jobs wait without losing attempts, the alert address (`ALERT_EMAIL`) gets an hourly "AI scoring is paused" email, and Settings > AI scoring says the key is missing.
+- `ANTHROPIC_API_KEY`: the Anthropic Console key (with a monthly cap) that AI scoring uses, on the cron service, where scoring jobs run, and on web, for the rubric editor's Try it. Never logged or returned. Without it nothing is scored: jobs wait without losing attempts, the alert address (`ALERT_EMAIL`) gets one "AI scoring is paused" email for the outage (the same for a key Anthropic refuses), the daily digest says scoring is paused until a scoring call goes through, and Settings > AI scoring says the key is missing.
 - `SCORING_PROVIDER`: leave it unset in production, which means `live`; `fake` uses the deterministic stand-in that calls nothing (the default everywhere else, and what the tests use).
 - `SCORING_MODEL`: optional, the model live scoring calls; blank means `claude-opus-5-5`. Each score records the model that answered.
 
